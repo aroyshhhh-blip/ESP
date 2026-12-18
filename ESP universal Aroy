@@ -1,0 +1,710 @@
+--!nocheck
+-- Aroy — Roblox ESP Suite v1.1
+-- Per-feature live toggles, orange-card UI, Drawing API.
+-- loadstring(game:HttpGet("<pastebin-raw-url>"))() safe.
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local Workspace         = game:GetService("Workspace")
+local Camera            = Workspace.CurrentCamera
+
+local LocalPlayer       = Players.LocalPlayer
+local Drawing           = Drawing or {}
+
+--------------------------------------------------------------------
+-- Config
+--------------------------------------------------------------------
+local Config = {
+    Enabled          = true,
+    UsernameESP      = true,
+    DisplayNameESP   = true,
+    OutlineESP       = true,
+    BoxESP           = true,
+    SkeletonESP      = true,
+    TeamCheck        = false,
+    MaxDistance      = 1200,
+    BoxColor         = Color3.fromRGB(255, 145, 0),
+    NameColor        = Color3.fromRGB(255, 200, 140),
+    SkeletonColor    = Color3.fromRGB(255, 255, 255),
+    OutlineColor     = Color3.fromRGB(255, 145, 0),
+}
+
+--------------------------------------------------------------------
+-- ESP store / helpers
+--------------------------------------------------------------------
+local Esp = {}
+local Connections = {}
+
+local function newDrawing(class, props)
+    local ok, d = pcall(function() return Drawing.new(class) end)
+    if not ok or not d then return nil end
+    for k, v in next, props do d[k] = v end
+    return d
+end
+
+local function makeEntry(player)
+    if Esp[player] then return Esp[player] end
+    local e = { player = player, list = {}, box = {}, outline = {}, skeleton = {}, healthBar = {},
+                name = nil, display = nil, visible = false }
+    Esp[player] = e
+    return e
+end
+
+local function removeEntry(player)
+    local e = Esp[player]
+    if not e then return end
+    if e.name then e.name:Remove() end
+    if e.display then e.display:Remove() end
+    for _, d in next, e.box do d:Remove() end
+    for _, d in next, e.outline do d:Remove() end
+    for _, d in next, e.healthBar do d:Remove() end
+    for _, d in next, e.skeleton do d:Remove() end
+    Esp[player] = nil
+end
+
+local function hideAll(e)
+    if e.name then e.name.Visible = false end
+    if e.display then e.display.Visible = false end
+    for _, d in next, e.box do d.Visible = false end
+    for _, d in next, e.outline do d.Visible = false end
+    for _, d in next, e.healthBar do d.Visible = false end
+    for _, d in next, e.skeleton do d.Visible = false end
+end
+
+--------------------------------------------------------------------
+-- Skeleton joints
+--------------------------------------------------------------------
+local function bonePairs()
+    return {
+        {"Head","UpperTorso"},{"UpperTorso","LowerTorso"},
+        {"LowerTorso","LeftUpperLeg"},{"LowerTorso","RightUpperLeg"},
+        {"LeftUpperArm","LeftLowerArm"},{"LeftLowerArm","LeftHand"},
+        {"RightUpperArm","RightLowerArm"},{"RightLowerArm","RightHand"},
+        {"LeftUpperLeg","LeftLowerLeg"},{"LeftLowerLeg","LeftFoot"},
+        {"RightUpperLeg","RightLowerLeg"},{"RightLowerLeg","RightFoot"},
+        {"UpperTorso","LeftUpperArm"},{"UpperTorso","RightUpperArm"},
+    }
+end
+
+--------------------------------------------------------------------
+-- Geometry
+--------------------------------------------------------------------
+local function projectToScreen(v3)
+    local v, onScreen = Camera:WorldToScreenPoint(v3)
+    return Vector2.new(v.X, v.Y), v.Z, onScreen
+end
+
+local function getCharacterBounds(character)
+    local head = character:FindFirstChild("Head")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not (head and root and humanoid) then return nil end
+    local pos = root.Position
+    local height = 5.5
+    if humanoid.HipHeight then height = humanoid.HipHeight * 2 + 4.3 end
+    local topPos = pos + Vector3.new(0, height / 2, 0)
+    local bottomPos = pos - Vector3.new(0, height / 2, 0)
+    return topPos, bottomPos, pos, head, root, humanoid, height
+end
+
+local function all(a, b) if a > b then return a else return b end end
+
+local function buildBoxFromScreen(topScreen, bottomScreen)
+    local top = projectToScreen(topScreen)
+    local bottom = projectToScreen(bottomScreen)
+    if not top or not bottom then return nil end
+    local heightPx = math.abs(bottom.Y - top.Y)
+    if heightPx < 8 or heightPx > 3000 then return nil end
+    local widthPx = heightPx * 0.45
+    local centerX = (top.X + bottom.X) * 0.5
+    return {
+        x1 = centerX - widthPx * 0.5, x2 = centerX + widthPx * 0.5,
+        y1 = top.Y, y2 = bottom.Y,
+        width = widthPx, height = heightPx,
+        center = Vector2.new(centerX, (top.Y + bottom.Y) * 0.5),
+    }
+end
+
+--------------------------------------------------------------------
+-- Drawing layers
+--------------------------------------------------------------------
+local function ensureSkeleton(e, count)
+    local sk = e.skeleton
+    while #sk < count do
+        local d = newDrawing("Line", {
+            Color = Config.SkeletonColor, Thickness = 1.4, Transparency = 1, Visible = false,
+        })
+        if not d then break end
+        sk[#sk + 1] = d
+    end
+end
+
+local function ensureBox(e)
+    if #e.box < 4 then
+        for i = #e.box + 1, 4 do
+            local d = newDrawing("Line", {
+                Color = Config.BoxColor, Thickness = 1.6, Transparency = 1, Visible = false,
+            })
+            if d then e.box[i] = d end
+        end
+    end
+    if #e.outline < 4 then
+        for i = #e.outline + 1, 4 do
+            local d = newDrawing("Line", {
+                Color = Config.OutlineColor, Thickness = 3.0, Transparency = 0.55, Visible = false,
+            })
+            if d then e.outline[i] = d end
+        end
+    end
+end
+
+local function drawBox(e, b)
+    ensureBox(e)
+    local corners = {
+        {Vector2.new(b.x1, b.y1), Vector2.new(b.x2, b.y1)},
+        {Vector2.new(b.x2, b.y1), Vector2.new(b.x2, b.y2)},
+        {Vector2.new(b.x2, b.y2), Vector2.new(b.x1, b.y2)},
+        {Vector2.new(b.x1, b.y2), Vector2.new(b.x1, b.y1)},
+    }
+    for i = 1, 4 do
+        local line = e.box[i]
+        if line then
+            line.From, line.To = corners[i][1], corners[i][2]
+            line.Color = Config.BoxColor
+            line.Visible = Config.BoxESP and Config.Enabled
+        end
+        local outline = e.outline[i]
+        if outline then
+            outline.From, outline.To = corners[i][1], corners[i][2]
+            outline.Color = Config.OutlineColor
+            outline.Visible = Config.OutlineESP and Config.BoxESP and Config.Enabled
+        end
+    end
+end
+
+local function ensureHealthBar(e)
+    if #e.healthBar < 2 then
+        for i = #e.healthBar + 1, 2 do
+            local d = newDrawing("Line", {
+                Color = Color3.fromRGB(80, 255, 120), Thickness = 2, Transparency = 1, Visible = false,
+            })
+            if d then e.healthBar[i] = d end
+        end
+    end
+end
+
+local function drawHealthBar(e, b, humanoid)
+    ensureHealthBar(e)
+    local pct = math.clamp(humanoid.Health / all(humanoid.MaxHealth, 1), 0, 1)
+    local barX = b.x1 - 5
+    local y1 = b.y2
+    local y2 = b.y1 + (1 - pct) * (b.y2 - b.y1)
+    local total, fill = e.healthBar[1], e.healthBar[2]
+    if total and fill then
+        total.From, total.To = Vector2.new(barX, b.y1), Vector2.new(barX, b.y2)
+        total.Color = Color3.fromRGB(40, 40, 40)
+        total.Visible = Config.BoxESP and Config.Enabled
+        fill.From, fill.To = Vector2.new(barX, y2), Vector2.new(barX, y1)
+        fill.Color = pct > 0.5 and Color3.fromRGB(80, 255, 120)
+                     or pct > 0.25 and Color3.fromRGB(255, 200, 60)
+                     or Color3.fromRGB(255, 90, 90)
+        fill.Visible = Config.BoxESP and Config.Enabled
+    end
+end
+
+local function ensureText(e)
+    if not e.name then
+        e.name = newDrawing("Text", {
+            Size = 14, Center = true, Outline = true, OutlineColor = Color3.fromRGB(15, 15, 15),
+            Color = Config.NameColor, Visible = false,
+        })
+    end
+    if not e.display then
+        e.display = newDrawing("Text", {
+            Size = 12, Center = true, Outline = true, OutlineColor = Color3.fromRGB(15, 15, 15),
+            Color = Color3.fromRGB(255, 255, 255), Visible = false,
+        })
+    end
+end
+
+local function drawNames(e, b, player)
+    ensureText(e)
+    if e.name then
+        e.name.Text = player.Name
+        e.name.Position = Vector2.new(b.center.X, b.y1 - 16)
+        e.name.Color = Config.NameColor
+        e.name.Visible = Config.UsernameESP and Config.Enabled
+    end
+    if e.display then
+        e.display.Text = string.format("(@%s)", player.DisplayName)
+        e.display.Position = Vector2.new(b.center.X, b.y1 - 32)
+        e.display.Visible = Config.DisplayNameESP and Config.Enabled
+    end
+end
+
+local function drawSkeleton(e, character)
+    if not (Config.SkeletonESP and Config.Enabled) then
+        for _, d in next, e.skeleton do d.Visible = false end
+        return
+    end
+    if not character then return end
+    local parts = {}
+    for _, n in next, {"Head","UpperTorso","LowerTorso","LeftUpperArm","LeftLowerArm","LeftHand",
+                       "RightUpperArm","RightLowerArm","RightHand","LeftUpperLeg","LeftLowerLeg",
+                       "LeftFoot","RightUpperLeg","RightLowerLeg","RightFoot"} do
+        local p = character:FindFirstChild(n)
+        if p and p:IsA("BasePart") then parts[n] = p end
+    end
+    local pairsToDraw = {}
+    for _, pair in next, bonePairs() do
+        if parts[pair[1]] and parts[pair[2]] then
+            pairsToDraw[#pairsToDraw + 1] = {parts[pair[1]], parts[pair[2]]}
+        end
+    end
+    ensureSkeleton(e, #pairsToDraw)
+    for i = 1, #pairsToDraw do
+        local d = e.skeleton[i]
+        if d then
+            local a, b = pairsToDraw[i][1], pairsToDraw[i][2]
+            d.From = projectToScreen(a.Position)
+            d.To = projectToScreen(b.Position)
+            d.Color = Config.SkeletonColor
+            d.Visible = true
+        end
+    end
+    for i = #pairsToDraw + 1, #e.skeleton do e.skeleton[i].Visible = false end
+end
+
+--------------------------------------------------------------------
+-- Outline via Highlight
+--------------------------------------------------------------------
+local function ensureHighlight(e, character)
+    if e.highlight and e.highlight.Parent then return e.highlight end
+    if not character then return nil end
+    local ok, hl = pcall(function()
+        local h = Instance.new("Highlight")
+        h.Name = "AroyESP_Outline"
+        h.FillTransparency = 1
+        h.OutlineColor = Config.OutlineColor
+        h.OutlineTransparency = 0.2
+        h.Adornee = character
+        h.Parent = character
+        return h
+    end)
+    if ok then e.highlight = hl ; return hl end
+    return nil
+end
+
+local function clearHighlight(e)
+    if e.highlight then pcall(function() e.highlight:Destroy() end) ; e.highlight = nil end
+end
+
+--------------------------------------------------------------------
+-- Player update
+--------------------------------------------------------------------
+local function updatePlayer(player)
+    if player == LocalPlayer then return end
+    local e = makeEntry(player)
+    local character = player.Character
+    if not character then hideAll(e) ; clearHighlight(e) ; return end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not (humanoid and root) then hideAll(e) ; clearHighlight(e) ; return end
+    if humanoid.Health <= 0 then hideAll(e) ; clearHighlight(e) ; return end
+    if Config.TeamCheck and LocalPlayer.Team and player.Team == LocalPlayer.Team then
+        hideAll(e) ; clearHighlight(e) ; return
+    end
+    if (Camera.CFrame.Position - root.Position).Magnitude > Config.MaxDistance then
+        hideAll(e) ; clearHighlight(e) ; return
+    end
+
+    local bounds = getCharacterBounds(character)
+    if not bounds then hideAll(e) ; clearHighlight(e) ; return end
+    local topPos, bottomPos, pos, head, rootPart, hp, height = getCharacterBounds(character)
+    local box = buildBoxFromScreen(topPos, bottomPos)
+    if not box then hideAll(e) ; clearHighlight(e) ; return end
+
+    drawBox(e, box)
+    drawHealthBar(e, box, hp)
+    drawNames(e, box, player)
+    drawSkeleton(e, character)
+
+    local hl = ensureHighlight(e, character)
+    if hl then
+        hl.OutlineColor = Config.OutlineColor
+        hl.Enabled = Config.OutlineESP and Config.Enabled
+        hl.OutlineTransparency = 0.15
+    end
+end
+
+--------------------------------------------------------------------
+-- URL/name webhook placeholder (optional)
+--------------------------------------------------------------------
+local NAME_TAG = "Aroy"
+
+--------------------------------------------------------------------
+-- UI
+--------------------------------------------------------------------
+local Palette = {
+    PANEL     = Color3.fromRGB(22, 22, 28),
+    CARD      = Color3.fromRGB(18, 18, 24),
+    STROKE    = Color3.fromRGB(42, 42, 52),
+    ACCENT    = Color3.fromRGB(255, 122, 28),
+    ACCENT_D  = Color3.fromRGB(210, 90, 16),
+    TEXT      = Color3.fromRGB(240, 240, 246),
+    MUTED     = Color3.fromRGB(148, 148, 162),
+    GREEN     = Color3.fromRGB(80, 255, 130),
+    RED       = Color3.fromRGB(255, 80, 80),
+    KNOB_OFF  = Color3.fromRGB(48, 48, 58),
+}
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = NAME_TAG .. "_UI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local function corner(parent, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 10)
+    c.Parent = parent
+    return c
+end
+
+local function stroke(parent, col, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = col or Palette.STROKE
+    s.Thickness = thickness or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+local function tween(instance, duration, style, direction, goal)
+    local t = TweenInfo.new(duration or 0.18, style or Enum.EasingStyle.Quart,
+                            direction or Enum.EasingDirection.Out)
+    local tw = Instance.new("Tween")
+    tw.Instance = instance
+    tw.TweenInfo = t
+    tw.Properties = goal
+    return tw
+end
+
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.fromOffset(300, 118)
+Main.Position = UDim2.new(0, 40, 0, 40)
+Main.BackgroundColor3 = Palette.PANEL
+Main.BackgroundTransparency = 0.03
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Parent = ScreenGui
+corner(Main, 16)
+local mainStroke = stroke(Main, Palette.STROKE, 1.2)
+
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, -20, 0, 32)
+Header.Position = UDim2.new(0, 10, 0, 8)
+Header.BackgroundTransparency = 1
+Header.Parent = Main
+
+local Logo = Instance.new("TextLabel")
+Logo.Name = "Logo"
+Logo.Text = NAME_TAG
+Logo.Font = Enum.Font.GothamBlack
+Logo.TextSize = 22
+Logo.TextColor3 = Palette.ACCENT
+Logo.TextXAlignment = Enum.TextXAlignment.Left
+Logo.Size = UDim2.new(0, 90, 1, 0)
+Logo.BackgroundTransparency = 1
+Logo.Parent = Header
+
+local Version = Instance.new("TextLabel")
+Version.Name = "Version"
+Version.Text = "v1.1.0"
+Version.Font = Enum.Font.Gotham
+Version.TextSize = 12
+Version.TextColor3 = Palette.MUTED
+Version.Size = UDim2.new(0, 60, 1, 0)
+Version.Position = UDim2.new(0, 92, 0, 2)
+Version.TextXAlignment = Enum.TextXAlignment.Left
+Version.BackgroundTransparency = 1
+Version.Parent = Header
+
+local ToggleAll = Instance.new("TextButton")
+ToggleAll.Name = "Power"
+ToggleAll.Text = "ON"
+ToggleAll.Font = Enum.Font.GothamBold
+ToggleAll.TextSize = 11
+ToggleAll.TextColor3 = Palette.GREEN
+ToggleAll.BackgroundColor3 = Color3.fromRGB(26, 42, 30)
+ToggleAll.BorderSizePixel = 0
+ToggleAll.Size = UDim2.new(0, 46, 1, 0)
+ToggleAll.Position = UDim2.new(1, -80, 0, 0)
+ToggleAll.Parent = Header
+corner(ToggleAll, 8)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Name = "Close"
+CloseBtn.Text = "×"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 20
+CloseBtn.TextColor3 = Palette.MUTED
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+CloseBtn.Position = UDim2.new(1, -28, 0, 2)
+CloseBtn.Parent = Header
+
+local Body = Instance.new("Frame")
+Body.Name = "Body"
+Body.Size = UDim2.new(1, -20, 0, 0)
+Body.Position = UDim2.new(0, 10, 0, 46)
+Body.AutomaticSize = Enum.AutomaticSize.Y
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local list = Instance.new("UIListLayout")
+list.Padding = UDim.new(0, 6)
+list.SortOrder = Enum.SortOrder.LayoutOrder
+list.Parent = Body
+
+local RowControllers = {}
+
+local function makeRow(labelText, key)
+    local Row = Instance.new("TextButton")
+    Row.Name = labelText
+    Row.LayoutOrder = #RowControllers + 1
+    Row.Size = UDim2.new(1, 0, 0, 44)
+    Row.BackgroundColor3 = Palette.CARD
+    Row.BorderSizePixel = 0
+    Row.Text = ""
+    Row.AutoButtonColor = false
+    Row.ClipsDescendants = true
+    Row.Parent = Body
+    corner(Row, 10)
+    local rs = stroke(Row, Palette.STROKE, 1)
+
+    local dot = Instance.new("Frame")
+    dot.Name = "Dot"
+    dot.Size = UDim2.fromOffset(10, 10)
+    dot.Position = UDim2.new(0, 14, 0.5, -5)
+    dot.BackgroundColor3 = Palette.MUTED
+    dot.BorderSizePixel = 0
+    dot.Parent = Row
+    corner(dot, 5)
+
+    local label = Instance.new("TextLabel")
+    label.Name = "Label"
+    label.Text = labelText
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextColor3 = Palette.TEXT
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.new(1, -60, 1, 0)
+    label.Position = UDim2.new(0, 34, 0, 0)
+    label.Parent = Row
+
+    local toggle = Instance.new("Frame")
+    toggle.Name = "Toggle"
+    toggle.Size = UDim2.fromOffset(34, 18)
+    toggle.Position = UDim2.new(1, -46, 0.5, -9)
+    toggle.BackgroundColor3 = Palette.KNOB_OFF
+    toggle.BorderSizePixel = 0
+    toggle.Parent = Row
+    corner(toggle, 9)
+
+    local knob = Instance.new("Frame")
+    knob.Name = "Knob"
+    knob.Size = UDim2.fromOffset(14, 14)
+    knob.Position = UDim2.new(0, 2, 0.5, -7)
+    knob.BackgroundColor3 = Palette.TEXT
+    knob.BorderSizePixel = 0
+    knob.Parent = toggle
+    corner(knob, 7)
+
+    local function refresh(animated)
+        local on = Config[key] == true
+        dot.BackgroundColor3 = on and Palette.ACCENT or Palette.MUTED
+        rs.Color = on and Palette.ACCENT or Palette.STROKE
+        local goalBg = on and Palette.ACCENT or Palette.KNOB_OFF
+        local goalKnob = UDim2.new(0, on and 18 or 2, 0.5, -7)
+        if animated then
+            tween(toggle, 0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out, { BackgroundColor3 = goalBg }):Play()
+            tween(knob, 0.18, Enum.EasingStyle.Quart, Enum.EasingDirection.Out, { Position = goalKnob }):Play()
+        else
+            toggle.BackgroundColor3 = goalBg
+            knob.Position = goalKnob
+        end
+    end
+
+    Row.MouseEnter:Connect(function()
+        tween(Row, 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { BackgroundColor3 = Color3.fromRGB(26, 26, 34) }):Play()
+    end)
+    Row.MouseLeave:Connect(function()
+        tween(Row, 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { BackgroundColor3 = Palette.CARD }):Play()
+    end)
+
+    Row.MouseButton1Click:Connect(function()
+        Config[key] = not Config[key]
+        refresh(true)
+    end)
+
+    local controller = { key = key, row = Row, toggle = toggle, knob = knob, dot = dot, stroke = rs, refresh = refresh }
+    RowControllers[#RowControllers + 1] = controller
+    refresh(false)
+    return controller
+end
+
+local FeatureRows = {
+    makeRow("Username ESP",     "UsernameESP"),
+    makeRow("Display Name ESP", "DisplayNameESP"),
+    makeRow("Outline ESP",      "OutlineESP"),
+    makeRow("Box ESP",          "BoxESP"),
+    makeRow("Skeleton ESP",     "SkeletonESP"),
+}
+
+local Launch = Instance.new("TextButton")
+Launch.Name = "Launch"
+Launch.Text = "Launch"
+Launch.Font = Enum.Font.GothamBold
+Launch.TextSize = 15
+Launch.TextColor3 = Color3.fromRGB(255, 255, 255)
+Launch.BackgroundColor3 = Palette.ACCENT
+Launch.BorderSizePixel = 0
+Launch.AutoButtonColor = false
+Launch.Size = UDim2.new(1, -20, 0, 42)
+Launch.Position = UDim2.new(0, 10, 0, 62)
+Launch.ZIndex = 2
+Launch.Parent = Main
+corner(Launch, 12)
+stroke(Launch, Palette.ACCENT_D, 1)
+
+Launch.MouseEnter:Connect(function()
+    tween(Launch, 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { BackgroundColor3 = Color3.fromRGB(255, 152, 60) }):Play()
+end)
+Launch.MouseLeave:Connect(function()
+    tween(Launch, 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, { BackgroundColor3 = Palette.ACCENT }):Play()
+end)
+
+local function syncMasterVisual()
+    ToggleAll.Text = Config.Enabled and "ON" or "OFF"
+    ToggleAll.TextColor3 = Config.Enabled and Palette.GREEN or Palette.RED
+    ToggleAll.BackgroundColor3 = Config.Enabled and Color3.fromRGB(26, 42, 30) or Color3.fromRGB(42, 26, 28)
+end
+
+ToggleAll.MouseButton1Click:Connect(function()
+    Config.Enabled = not Config.Enabled
+    syncMasterVisual()
+end)
+syncMasterVisual()
+
+local function resizeMain(open)
+    local targetH = open and (60 + #FeatureRows * 50 + 60) or 118
+    tween(Main, 0.28, Enum.EasingStyle.Quart, Enum.EasingDirection.Out, { Size = UDim2.fromOffset(300, targetH) }):Play()
+end
+
+local menuOpen = false
+local function applyMenuVisibility(open)
+    for _, c in next, RowControllers do c.row.Visible = open end
+    Launch.Visible = open
+end
+
+applyMenuVisibility(menuOpen)
+resizeMain(menuOpen)
+
+CloseBtn.MouseButton1Click:Connect(function()
+    menuOpen = not menuOpen
+    applyMenuVisibility(menuOpen)
+    resizeMain(menuOpen)
+end)
+CloseBtn.MouseEnter:Connect(function() CloseBtn.TextColor3 = Palette.ACCENT end)
+CloseBtn.MouseLeave:Connect(function() CloseBtn.TextColor3 = Palette.MUTED end)
+
+--------------------------------------------------------------------
+-- Drag
+--------------------------------------------------------------------
+local dragging, dragStart, startPos
+Main.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = Main.Position
+        local conn
+        conn = input.Changed:Connect(function()
+            if dragging and input.UserInputState == Enum.UserInputState.Change then
+                local delta = input.Position - dragStart
+                Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                                          startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            elseif input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+                if conn then conn:Disconnect() end
+            end
+        end)
+    end
+end)
+
+--------------------------------------------------------------------
+-- Render loop
+--------------------------------------------------------------------
+RunService.RenderStepped:Connect(function()
+    if not Config.Enabled then
+        for _, e in next, Esp do hideAll(e) ; clearHighlight(e) end
+        return
+    end
+    for _, player in next, Players:GetPlayers() do
+        pcall(updatePlayer, player)
+    end
+    for player, e in next, Esp do
+        if not player or not player.Parent then
+            removeEntry(player)
+            clearHighlight(e)
+        end
+    end
+end)
+
+--------------------------------------------------------------------
+-- Character + player bindings
+--------------------------------------------------------------------
+local function hookPlayer(player)
+    local function onCharacter()
+        local e = Esp[player] or makeEntry(player)
+        if e.highlight then clearHighlight(e) end
+    end
+    if player.Character then pcall(onCharacter) end
+    Connections[player] = player.CharacterAdded:Connect(onCharacter)
+end
+
+for _, player in next, Players:GetPlayers() do
+    if player ~= LocalPlayer then hookPlayer(player) end
+end
+Players.PlayerAdded:Connect(function(player)
+    if player ~= LocalPlayer then hookPlayer(player) end
+end)
+Players.PlayerRemoving:Connect(function(player)
+    local e = Esp[player]
+    if e then removeEntry(player) ; clearHighlight(e) end
+    if Connections[player] then Connections[player]:Disconnect() ; Connections[player] = nil end
+end)
+
+--------------------------------------------------------------------
+-- Programmatic API
+--------------------------------------------------------------------
+_G.Aroy = {
+    Config = Config,
+    rows = RowControllers,
+    set = function(key, value)
+        Config[key] = value
+        for _, c in next, RowControllers do if c.key == key then c.refresh(true) end end
+        if key == "Enabled" then syncMasterVisual() end
+    end,
+    toggle = function(key)
+        Config[key] = not Config[key]
+        for _, c in next, RowControllers do if c.key == key then c.refresh(true) end end
+        if key == "Enabled" then syncMasterVisual() end
+    end,
+}
+
+return true
